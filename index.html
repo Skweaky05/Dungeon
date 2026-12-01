@@ -1,0 +1,598 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Подземелье</title>
+<style>
+  body {
+    margin: 0;
+    background: #0a0a0e;
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    min-height: 100vh;
+  }
+  canvas {
+    background: #0a0a0e;
+    max-width: 100%;
+    height: auto;
+  }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+
+<script>
+// ---------- НАСТРОЙКИ ----------
+const TILE = 24;
+const MAP_W = 60, MAP_H = 34;
+const HUD_H = 160;
+const WIDTH = MAP_W * TILE;
+const HEIGHT = MAP_H * TILE + HUD_H;
+const VIEW_RADIUS = 8;
+const AGGRO_RADIUS = 9;
+
+const WALL = 0, FLOOR = 1, STAIRS = 2;
+const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+const FONT = '"Courier New", Consolas, "DejaVu Sans Mono", monospace';
+
+const C = {
+  BG: '#0a0a0e',
+  WALL_LIT: 'rgb(95,90,110)',
+  WALL_DARK: 'rgb(45,42,58)',
+  FLOOR_LIT: 'rgb(70,64,58)',
+  FLOOR_DARK: 'rgb(34,31,28)',
+  STAIRS_LIT: 'rgb(255,210,0)',
+  STAIRS_DARK: 'rgb(110,90,0)',
+  TEXT: 'rgb(225,225,225)',
+  DIM: 'rgb(140,140,150)',
+  RED: 'rgb(210,50,50)',
+  GOLD: 'rgb(255,215,0)',
+  BLUE: 'rgb(90,170,255)',
+  PLAYER: 'rgb(255,255,255)',
+  HUD: 'rgb(20,20,28)',
+  HP_BG: 'rgb(70,20,20)',
+};
+
+// имя, символ, цвет, здоровье, атака, опыт, с какого этажа
+const MONSTER_TYPES = [
+  { name: 'Слизь',  ch: 's', color: 'rgb(100,220,100)', hp: 6,  atk: 2, xp: 5,  min: 1 },
+  { name: 'Крыса',  ch: 'r', color: 'rgb(170,130,90)',  hp: 8,  atk: 3, xp: 7,  min: 1 },
+  { name: 'Гоблин', ch: 'g', color: 'rgb(140,210,70)',  hp: 12, atk: 4, xp: 12, min: 2 },
+  { name: 'Скелет', ch: 'k', color: 'rgb(230,230,230)', hp: 16, atk: 5, xp: 18, min: 3 },
+  { name: 'Орк',    ch: 'o', color: 'rgb(210,110,60)',  hp: 24, atk: 7, xp: 30, min: 4 },
+  { name: 'Тень',   ch: 'T', color: 'rgb(170,100,230)', hp: 30, atk: 9, xp: 45, min: 6 },
+];
+
+// ---------- ВСПОМОГАТЕЛЬНЫЕ ----------
+const canvas = document.getElementById('game');
+canvas.width = WIDTH;
+canvas.height = HEIGHT;
+const ctx = canvas.getContext('2d');
+
+function randint(a, b) {
+  return a + Math.floor(Math.random() * (b - a + 1));
+}
+
+function choice(arr) {
+  return arr[Math.floor(Math.random() * arr.length)];
+}
+
+function key(x, y) {
+  return `${x},${y}`;
+}
+
+// ---------- РЕКОРДЫ ----------
+function loadRecords() {
+  try {
+    return {
+      depth: Number(localStorage.getItem('bestDepth') || 0),
+      kills: Number(localStorage.getItem('bestKills') || 0),
+    };
+  } catch (e) {
+    // localStorage может быть недоступен, например в некоторых режимах браузера
+    return { depth: 0, kills: 0 };
+  }
+}
+
+function saveRecord() {
+  const best = loadRecords();
+  const newDepth = G.depth > best.depth;
+  const newKills = G.kills > best.kills;
+  try {
+    if (newDepth) localStorage.setItem('bestDepth', G.depth);
+    if (newKills) localStorage.setItem('bestKills', G.kills);
+  } catch (e) {
+    // если сохранить не удалось, игра всё равно продолжает работать
+  }
+  G.newRecord = newDepth || newKills;
+}
+
+// ---------- ГЕНЕРАЦИЯ ПОДЗЕМЕЛИЙ ----------
+function carveH(grid, x1, x2, y) {
+  for (let x = Math.min(x1, x2); x <= Math.max(x1, x2); x++) grid[y][x] = FLOOR;
+}
+
+function carveV(grid, y1, y2, x) {
+  for (let y = Math.min(y1, y2); y <= Math.max(y1, y2); y++) grid[y][x] = FLOOR;
+}
+
+function center(r) {
+  return { x: r.x + Math.floor(r.w / 2), y: r.y + Math.floor(r.h / 2) };
+}
+
+// аналог rect.inflate(4,4).colliderect(other)
+function overlapsInflated(a, b, m) {
+  return a.x - m < b.x + b.w && b.x < a.x + a.w + m &&
+         a.y - m < b.y + b.h && b.y < a.y + a.h + m;
+}
+
+function randomPointIn(r) {
+  return { x: randint(r.x, r.x + r.w - 1), y: randint(r.y, r.y + r.h - 1) };
+}
+
+function generateDungeon() {
+  while (true) {
+    const grid = Array.from({ length: MAP_H }, () => Array(MAP_W).fill(WALL));
+    const rooms = [];
+    for (let i = 0; i < 300; i++) {
+      if (rooms.length >= 12) break;
+      const w = randint(5, 10), h = randint(4, 7);
+      const x = randint(1, MAP_W - w - 2);
+      const y = randint(1, MAP_H - h - 2);
+      const room = { x, y, w, h };
+      if (rooms.some(r => overlapsInflated(room, r, 2))) continue;
+
+      for (let yy = y; yy < y + h; yy++)
+        for (let xx = x; xx < x + w; xx++)
+          grid[yy][xx] = FLOOR;
+
+      if (rooms.length) {
+        const p = center(rooms[rooms.length - 1]);
+        const c = center(room);
+        if (Math.random() < 0.5) {
+          carveH(grid, p.x, c.x, p.y);
+          carveV(grid, p.y, c.y, c.x);
+        } else {
+          carveV(grid, p.y, c.y, p.x);
+          carveH(grid, p.x, c.x, c.y);
+        }
+      }
+      rooms.push(room);
+    }
+    if (rooms.length >= 2) return { grid, rooms };
+  }
+}
+
+// ---------- СОСТОЯНИЕ ИГРЫ ----------
+let G = null;
+
+function addMsg(text) {
+  G.log.push(text);
+  if (G.log.length > 50) G.log = G.log.slice(-50);
+}
+
+function newGame() {
+  G = {
+    depth: 1,
+    player: {
+      x: 0, y: 0, char: '@', color: C.PLAYER, name: 'Герой',
+      hp: 30, maxHp: 30, atk: 5,
+      level: 1, xp: 0, nextXp: 20,
+    },
+    potions: 1,
+    kills: 0,
+    pendingLevelups: 0,
+    gameOver: false,
+    newRecord: false,
+    log: [],
+    grid: null,
+    explored: null,
+    visible: new Set(),
+    monsters: [],
+    items: new Map(),
+    stairs: null,
+  };
+  addMsg('Вы входите в подземелье. Найдите лестницу вниз (>).');
+  newLevel();
+}
+
+function newLevel() {
+  const { grid, rooms } = generateDungeon();
+  G.grid = grid;
+  G.explored = Array.from({ length: MAP_H }, () => Array(MAP_W).fill(false));
+  G.visible = new Set();
+
+  const start = center(rooms[0]);
+  G.player.x = start.x;
+  G.player.y = start.y;
+
+  G.stairs = center(rooms[rooms.length - 1]);
+  grid[G.stairs.y][G.stairs.x] = STAIRS;
+
+  G.monsters = [];
+  G.items = new Map();
+  const occupied = new Set([key(start.x, start.y), key(G.stairs.x, G.stairs.y)]);
+
+  const monsterCount = Math.min(4 + G.depth, 14);
+  for (let i = 0; i < monsterCount; i++) {
+    const pos = randomPointIn(choice(rooms.slice(1)));
+    const k = key(pos.x, pos.y);
+    if (!occupied.has(k)) {
+      occupied.add(k);
+      G.monsters.push(spawnMonster(pos.x, pos.y));
+    }
+  }
+
+  const potionCount = randint(1, 3);
+  for (let i = 0; i < potionCount; i++) {
+    const pos = randomPointIn(choice(rooms));
+    const k = key(pos.x, pos.y);
+    if (!occupied.has(k)) {
+      occupied.add(k);
+      G.items.set(k, { x: pos.x, y: pos.y, kind: 'potion' });
+    }
+  }
+
+  updateFov();
+}
+
+function spawnMonster(x, y) {
+  const d = G.depth;
+  const options = MONSTER_TYPES.filter(m => m.min <= d);
+  const t = choice(options);
+  // монстры становятся сильнее с глубиной
+  return {
+    x, y,
+    char: t.ch,
+    color: t.color,
+    name: t.name,
+    hp: t.hp + d * 2,
+    atk: t.atk + Math.floor(d / 2),
+    xpReward: t.xp + d,
+  };
+}
+
+// ---------- ПОЛЕ ЗРЕНИЯ ----------
+function hasLos(x0, y0, x1, y1) {
+  const dx = Math.abs(x1 - x0);
+  const dy = -Math.abs(y1 - y0);
+  const sx = x0 < x1 ? 1 : -1;
+  const sy = y0 < y1 ? 1 : -1;
+  let err = dx + dy;
+  let x = x0, y = y0;
+  while (true) {
+    if (x === x1 && y === y1) return true;
+    if (!(x === x0 && y === y0) && G.grid[y][x] === WALL) return false;
+    const e2 = 2 * err;
+    if (e2 >= dy) { err += dy; x += sx; }
+    if (e2 <= dx) { err += dx; y += sy; }
+  }
+}
+
+function updateFov() {
+  const px = G.player.x, py = G.player.y;
+  G.visible = new Set();
+  for (let y = Math.max(0, py - VIEW_RADIUS); y <= Math.min(MAP_H - 1, py + VIEW_RADIUS); y++) {
+    for (let x = Math.max(0, px - VIEW_RADIUS); x <= Math.min(MAP_W - 1, px + VIEW_RADIUS); x++) {
+      if (hasLos(px, py, x, y)) {
+        G.visible.add(key(x, y));
+        G.explored[y][x] = true;
+      }
+    }
+  }
+}
+
+// ---------- ВСПОМОГАТЕЛЬНЫЕ ДЛЯ ХОДОВ ----------
+function passable(x, y) {
+  return x >= 0 && x < MAP_W && y >= 0 && y < MAP_H && G.grid[y][x] !== WALL;
+}
+
+function monsterAt(x, y) {
+  return G.monsters.find(m => m.x === x && m.y === y);
+}
+
+// ---------- БОЙ И ОПЫТ ----------
+function attack(attacker, defender) {
+  const p = G.player;
+  const dmg = Math.max(1, attacker.atk + randint(-1, 2));
+  defender.hp -= dmg;
+
+  if (attacker === p) {
+    addMsg(`Вы бьёте ${defender.name}: ${dmg} урона.`);
+    if (defender.hp <= 0) {
+      G.kills++;
+      G.monsters = G.monsters.filter(m => m !== defender);
+      addMsg(`${defender.name} повержен! +${defender.xpReward} опыта.`);
+      gainXp(defender.xpReward);
+    }
+  } else {
+    addMsg(`${attacker.name} бьёт вас: ${dmg} урона.`);
+    if (defender.hp <= 0) {
+      G.gameOver = true;
+      addMsg('Вы погибли...');
+      saveRecord();
+    }
+  }
+}
+
+function gainXp(amount) {
+  const p = G.player;
+  p.xp += amount;
+  while (p.xp >= p.nextXp) {
+    p.xp -= p.nextXp;
+    p.level++;
+    p.nextXp = Math.floor(p.nextXp * 1.5);
+    G.pendingLevelups++;
+    addMsg(`Новый уровень: ${p.level}! Выберите улучшение.`);
+  }
+}
+
+function applyUpgrade(choiceNum) {
+  const p = G.player;
+  if (choiceNum === 1) {
+    p.maxHp += 8;
+    p.hp += 8;
+    addMsg('Максимальное здоровье +8.');
+  } else if (choiceNum === 2) {
+    p.atk += 2;
+    addMsg('Атака +2.');
+  } else {
+    p.hp = p.maxHp;
+    addMsg('Здоровье полностью восстановлено.');
+  }
+  G.pendingLevelups--;
+}
+
+// ---------- ХОДЫ ----------
+function tryMove(dx, dy) {
+  const p = G.player;
+  const nx = p.x + dx, ny = p.y + dy;
+  const target = monsterAt(nx, ny);
+
+  if (target) {
+    attack(p, target);
+  } else if (passable(nx, ny)) {
+    p.x = nx;
+    p.y = ny;
+    const k = key(nx, ny);
+    if (G.items.has(k)) {
+      G.items.delete(k);
+      G.potions++;
+      addMsg('Вы подобрали зелье.');
+    }
+    if (G.grid[ny][nx] === STAIRS) {
+      G.depth++;
+      p.hp = Math.min(p.maxHp, p.hp + Math.floor(p.maxHp / 4));
+      addMsg(`Вы спускаетесь на этаж ${G.depth}. Немного здоровья восстановлено.`);
+      newLevel();
+      return;
+    }
+  } else {
+    return; // в стену ход не тратится
+  }
+
+  monstersAct();
+  updateFov();
+}
+
+function drinkPotion() {
+  if (G.potions <= 0) {
+    addMsg('У вас нет зелий.');
+    return;
+  }
+  G.potions--;
+  const heal = 12 + G.depth;
+  const p = G.player;
+  p.hp = Math.min(p.maxHp, p.hp + heal);
+  addMsg(`Вы выпили зелье: +${heal} здоровья.`);
+  monstersAct();
+  updateFov();
+}
+
+function monstersAct() {
+  const p = G.player;
+  for (const m of [...G.monsters]) {
+    const dist = Math.abs(p.x - m.x) + Math.abs(p.y - m.y);
+    if (dist === 1) {
+      attack(m, p);
+      if (G.gameOver) return;
+    } else if (dist <= AGGRO_RADIUS && hasLos(m.x, m.y, p.x, p.y)) {
+      moveMonsterTowards(m);
+    } else if (Math.random() < 0.3) {
+      const [dx, dy] = choice(DIRS);
+      tryMonsterStep(m, m.x + dx, m.y + dy);
+    }
+  }
+}
+
+function moveMonsterTowards(m) {
+  const p = G.player;
+  const dx = p.x - m.x, dy = p.y - m.y;
+  const sx = Math.sign(dx), sy = Math.sign(dy);
+  const options = Math.abs(dx) >= Math.abs(dy)
+    ? [[sx, 0], [0, sy]]
+    : [[0, sy], [sx, 0]];
+  for (const [ox, oy] of options) {
+    if ((ox || oy) && tryMonsterStep(m, m.x + ox, m.y + oy)) return;
+  }
+}
+
+function tryMonsterStep(m, x, y) {
+  const p = G.player;
+  if (passable(x, y) && !monsterAt(x, y) && !(x === p.x && y === p.y)) {
+    m.x = x;
+    m.y = y;
+    return true;
+  }
+  return false;
+}
+
+// ---------- ВВОД ----------
+function handleKey(code) {
+  if (G.gameOver) {
+    if (code === 'KeyR') newGame();
+    return;
+  }
+
+  if (G.pendingLevelups > 0) {
+    const map = { Digit1: 1, Digit2: 2, Digit3: 3, Numpad1: 1, Numpad2: 2, Numpad3: 3 };
+    if (map[code]) applyUpgrade(map[code]);
+    return;
+  }
+
+  const moves = {
+    ArrowUp: [0, -1], KeyW: [0, -1],
+    ArrowDown: [0, 1], KeyS: [0, 1],
+    ArrowLeft: [-1, 0], KeyA: [-1, 0],
+    ArrowRight: [1, 0], KeyD: [1, 0],
+  };
+
+  if (moves[code]) {
+    tryMove(...moves[code]);
+  } else if (code === 'Space' || code === 'Period') {
+    monstersAct();
+    updateFov();
+  } else if (code === 'KeyH') {
+    drinkPotion();
+  }
+}
+
+document.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(e.code)) {
+    e.preventDefault();
+  }
+  handleKey(e.code);
+  draw();
+});
+
+// ---------- ОТРИСОВКА ----------
+function drawChar(ch, color, x, y) {
+  ctx.fillStyle = color;
+  ctx.font = `bold ${TILE - 6}px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(ch, x * TILE + TILE / 2, y * TILE + TILE / 2 + 1);
+}
+
+function text(s, x, y, color = C.TEXT, align = 'left') {
+  ctx.fillStyle = color;
+  ctx.font = `16px ${FONT}`;
+  ctx.textAlign = align;
+  ctx.textBaseline = 'top';
+  ctx.fillText(s, x, y);
+}
+
+function drawMap() {
+  for (let y = 0; y < MAP_H; y++) {
+    for (let x = 0; x < MAP_W; x++) {
+      if (!G.explored[y][x]) continue;
+      const lit = G.visible.has(key(x, y));
+      const tile = G.grid[y][x];
+      let color;
+      if (tile === WALL) color = lit ? C.WALL_LIT : C.WALL_DARK;
+      else if (tile === STAIRS) color = lit ? C.STAIRS_LIT : C.STAIRS_DARK;
+      else color = lit ? C.FLOOR_LIT : C.FLOOR_DARK;
+
+      ctx.fillStyle = color;
+      ctx.fillRect(x * TILE, y * TILE, TILE - 1, TILE - 1);
+      if (tile === STAIRS) drawChar('>', C.BG, x, y);
+    }
+  }
+
+  for (const item of G.items.values()) {
+    if (G.visible.has(key(item.x, item.y))) drawChar('!', C.BLUE, item.x, item.y);
+  }
+  for (const m of G.monsters) {
+    if (G.visible.has(key(m.x, m.y))) drawChar(m.char, m.color, m.x, m.y);
+  }
+  drawChar('@', C.PLAYER, G.player.x, G.player.y);
+}
+
+function drawHud() {
+  const p = G.player;
+  const top = MAP_H * TILE;
+  const rec = loadRecords();
+  ctx.fillStyle = C.HUD;
+  ctx.fillRect(0, top, WIDTH, HUD_H);
+
+  text(`Этаж: ${G.depth}   Уровень: ${p.level}   Атака: ${p.atk}   ` +
+       `Опыт: ${p.xp}/${p.nextXp}   Зелья: ${G.potions}   Убито: ${G.kills}`,
+       10, top + 8);
+
+  // рекорды справа
+  text(`Рекорд: этаж ${rec.depth}, убито ${rec.kills}`,
+       WIDTH - 10, top + 8, C.GOLD, 'right');
+
+  const hp = Math.max(0, p.hp);
+  const barW = 300;
+  ctx.fillStyle = C.HP_BG;
+  ctx.fillRect(10, top + 36, barW, 16);
+  ctx.fillStyle = C.RED;
+  ctx.fillRect(10, top + 36, Math.floor(barW * hp / p.maxHp), 16);
+  text(`HP ${hp}/${p.maxHp}`, 320, top + 34);
+
+  text('Стрелки/WASD — ход   Пробел — ждать   H — зелье   R — заново (после смерти)',
+       10, top + 60, C.DIM);
+
+  G.log.slice(-4).forEach((msg, i) => text(msg, 10, top + 82 + i * 18));
+}
+
+function overlay(title, lines, color) {
+  ctx.fillStyle = 'rgba(0,0,0,0.67)';
+  ctx.fillRect(0, 0, WIDTH, MAP_H * TILE);
+
+  let y = Math.floor(MAP_H * TILE / 2) - 120;
+  ctx.fillStyle = color;
+  ctx.font = `bold 40px ${FONT}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(title, WIDTH / 2, y);
+
+  y += 70;
+  for (const line of lines) {
+    ctx.fillStyle = line.color || C.TEXT;
+    ctx.font = `16px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(line.text ?? line, WIDTH / 2, y);
+    y += 30;
+  }
+}
+
+function draw() {
+  ctx.fillStyle = C.BG;
+  ctx.fillRect(0, 0, WIDTH, HEIGHT);
+  drawMap();
+  drawHud();
+
+  const p = G.player;
+  if (G.pendingLevelups > 0) {
+    overlay('НОВЫЙ УРОВЕНЬ!', [
+      'Выберите улучшение:',
+      '1 — +8 к максимальному здоровью',
+      '2 — +2 к атаке',
+      '3 — полное восстановление здоровья',
+    ], C.GOLD);
+  } else if (G.gameOver) {
+    const rec = loadRecords();
+    const lines = [
+      `Глубина: этаж ${G.depth}`,
+      `Уровень: ${p.level}, убито врагов: ${G.kills}`,
+      '',
+      `Лучший результат: этаж ${rec.depth}, убито ${rec.kills}`,
+    ];
+    if (G.newRecord) lines.push({ text: 'НОВЫЙ РЕКОРД!', color: C.GOLD });
+    lines.push('');
+    lines.push('R — начать заново (новое подземелье)');
+    overlay('ВЫ ПОГИБЛИ', lines, C.RED);
+  }
+}
+
+// ---------- ЗАПУСК ----------
+newGame();
+draw();
+</script>
+</body>
+</html>
